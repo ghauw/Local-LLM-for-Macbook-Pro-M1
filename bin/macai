@@ -1,0 +1,367 @@
+#!/Users/sayan/.local-ai/venv/bin/python
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.status import Status
+
+app = typer.Typer(no_args_is_help=True)
+console = Console(stderr=True)
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+BASE = Path.home() / ".local-ai"
+CACHE = BASE / "cache"
+MEMORY = BASE / "memory"
+DEFAULT_CTX = 4096
+
+MODEL_MAP = {
+    "tiny": "mac-tiny",
+    "small": "mac-small",
+    "medium": "mac-medium",
+    "reason": "qwen3:4b-thinking",
+    "sh": "mac-small",
+    "py": "mac-small",
+    "js": "mac-small",
+}
+
+KEEP_POLICY = {
+    "mac-tiny": "30m",
+    "mac-small": "15m",
+    "mac-medium": "2m",
+    "qwen3:4b-thinking": "2m",
+}
+
+def run(cmd: str) -> str:
+    try:
+        return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return ""
+
+def choose_model(mode: str, task: str) -> str:
+    t = task.lower()
+    hard = any(x in t for x in [
+        "traceback", "stack trace", "architecture", "design", "debug", "why",
+        "reason", "explain", "refactor", "repo", "multi-step", "plan",
+        "permission denied", "not found", "error"
+    ])
+    trivial = any(x in t for x in [
+        "show", "list", "find", "which", "where", "port", "pid", "grep", "ls", "pwd"
+    ])
+
+    if mode == "reason":
+        return "qwen3:4b-thinking"
+    if hard:
+        return "mac-medium"
+    if trivial and mode == "sh":
+        return "mac-tiny"
+    return MODEL_MAP.get(mode, "mac-small")
+
+def clean_output(text: str) -> str:
+    text = text.strip()
+
+    # If first block is fenced command, pull it out.
+    m = re.search(r"```(?:sh|bash|zsh|shell)?\s*\n(.*?)\n```", text, re.S)
+    if m:
+        command = m.group(1).strip()
+        rest = re.sub(r"```(?:sh|bash|zsh|shell)?\s*\n.*?\n```", "", text, flags=re.S).strip()
+        return (command + ("\n" + rest if rest else "")).strip()
+
+    # Remove inline fence wrappers if any remain.
+    text = re.sub(r"^```(?:sh|bash|zsh|shell)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+def safety_warning(text: str) -> str:
+    risky = [
+        "rm -rf", "sudo rm", "mkfs", "dd if=", ":(){", "chmod -R 777",
+        "chown -R", "kill -9 -1", "diskutil erase", "> /dev/"
+    ]
+    low = text.lower()
+    for r in risky:
+        if r in low:
+            return f"RISK: command contains risky pattern: {r}"
+    return ""
+
+def ollama_ps_summary(model: str) -> str:
+    out = run("ollama ps")
+    if not out:
+        return "mem unknown"
+    for line in out.splitlines()[1:]:
+        if model in line:
+            parts = line.split()
+            if len(parts) >= 4:
+                return f"{parts[2]} {parts[3]}"
+            return "loaded"
+    return "not loaded"
+
+def detect_context() -> str:
+    cwd = Path.cwd()
+
+    py_envs = []
+    for name in [".venv", "venv", "env", ".env"]:
+        if (cwd / name).exists():
+            py_envs.append(name)
+
+    mem_chunks = []
+    if MEMORY.exists():
+        for p in sorted(MEMORY.glob("*.md")):
+            try:
+                mem_chunks.append(f"\n## {p.name}\n{p.read_text()[:2500]}")
+            except Exception:
+                pass
+
+    return f"""
+LIVE_CONTEXT:
+cwd: {cwd}
+shell: {os.environ.get("SHELL", "")}
+git_branch: {run("git branch --show-current")}
+git_status:
+{run("git status --short | head -30")}
+
+python_envs_in_cwd: {py_envs}
+python_path: {run("command -v python3 || command -v python")}
+python_version: {run("python3 --version || python --version")}
+
+package_json_in_cwd: {(cwd / "package.json").exists()}
+node_modules_in_cwd: {(cwd / "node_modules").exists()}
+node_path: {run("command -v node")}
+node_version: {run("node --version")}
+npm_path: {run("command -v npm")}
+npm_version: {run("npm --version")}
+
+LONG_TERM_MEMORY:
+{"".join(mem_chunks)}
+"""
+
+def build_prompt(mode: str, task: str, system_python: bool) -> str:
+    ctx = detect_context()
+    system_flag = "--system-python allowed" if system_python else "--system-python NOT allowed"
+
+    if mode == "sh":
+        return f"""Shell task on macOS zsh.
+Return exactly ONE safe copy-paste command first, then one terse reason.
+Do not wrap command in markdown fences.
+Avoid Linux-only commands. If uncertain, return one diagnostic command first.
+
+{ctx}
+
+TASK:
+{task}
+"""
+    if mode == "py":
+        return f"""Python task on macOS.
+Rules:
+- Check cwd for .venv, venv, env, .env before suggesting Python execution/install commands.
+- If local env exists, prefer its interpreter.
+- If no local env exists, ask user to point to interpreter.
+- System Python rule: {system_flag}.
+- Prefer python -m pip.
+- Do not wrap commands in markdown fences.
+Return minimal fix first, then one terse reason.
+
+{ctx}
+
+TASK:
+{task}
+"""
+    if mode == "js":
+        return f"""JS/Node task on macOS.
+Rules:
+- Check cwd for package.json before npm/node commands.
+- If node_modules exists, inspect before reinstalling.
+- If node/npm missing, ask before installing Node.
+- Avoid global npm installs unless explicitly needed.
+- Do not wrap commands in markdown fences.
+Return minimal fix first, then one terse reason.
+
+{ctx}
+
+TASK:
+{task}
+"""
+    if mode == "reason":
+        return f"""Reason through this local terminal/coding problem.
+Output:
+1. Diagnosis: concise.
+2. Delegate: mac-tiny, mac-small, or mac-medium.
+3. Next command: exactly ONE safe command if applicable.
+Do not wrap commands in markdown fences.
+
+{ctx}
+
+TASK:
+{task}
+"""
+    return f"{ctx}\n\nTASK:\n{task}"
+
+def call_ollama(model: str, prompt: str, ctx: int, raw: bool, keep_alive: Optional[str]):
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": True,
+        "keep_alive": keep_alive if keep_alive is not None else KEEP_POLICY.get(model, "5m"),
+        "options": {"num_ctx": ctx},
+    }
+
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    start = time.time()
+    final = {}
+    output = []
+
+    with urllib.request.urlopen(req) as resp:
+        with console.status(f"{model} running | mem {ollama_ps_summary(model)}", spinner="dots"):
+            for line in resp:
+                if not line.strip():
+                    continue
+                obj = json.loads(line.decode("utf-8"))
+                text = obj.get("response", "")
+                if text:
+                    output.append(text)
+                if obj.get("done"):
+                    final = obj
+                    break
+
+    full = "".join(output)
+    rendered = full if raw else clean_output(full)
+    warn = safety_warning(rendered)
+    if warn:
+        console.print(f"[red]{warn}[/red]")
+    print(rendered)
+    return rendered, final, time.time() - start
+
+def ns_to_s(ns):
+    try:
+        return float(ns) / 1_000_000_000
+    except Exception:
+        return 0.0
+
+def print_stats(model: str, final: dict, wall_s: float, ctx: int):
+    total_s = ns_to_s(final.get("total_duration", 0)) or wall_s
+    load_s = ns_to_s(final.get("load_duration", 0))
+    prompt_n = int(final.get("prompt_eval_count", 0) or 0)
+    out_n = int(final.get("eval_count", 0) or 0)
+    eval_s = ns_to_s(final.get("eval_duration", 0))
+    tok_s = (out_n / eval_s) if eval_s > 0 else 0
+    ctx_left = max(ctx - prompt_n - out_n, 0)
+
+    table = Table.grid(padding=(0, 1))
+    table.add_column()
+    table.add_column()
+    table.add_row("model", model)
+    table.add_row("time", f"{total_s:.2f}s")
+    table.add_row("load", f"{load_s:.2f}s")
+    table.add_row("prompt", f"{prompt_n} tok")
+    table.add_row("output", f"{out_n} tok")
+    table.add_row("speed", f"{tok_s:.1f} tok/s")
+    table.add_row("ctx left", f"~{ctx_left}/{ctx}")
+    table.add_row("mem", ollama_ps_summary(model))
+
+    console.print(Panel(table, title="macai stats", border_style="dim"))
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with (CACHE / "macai_runs.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "model": model,
+            "total_s": total_s,
+            "load_s": load_s,
+            "prompt_tokens": prompt_n,
+            "output_tokens": out_n,
+            "tok_s": tok_s,
+            "ctx": ctx,
+            "ctx_left_approx": ctx_left,
+        }) + "\n")
+
+def ask(mode: str, task: str, model: Optional[str], ctx: int, system_python: bool, stats: bool, raw: bool, keep_alive: Optional[str]):
+    selected_model = model or choose_model(mode, task)
+    prompt = build_prompt(mode, task, system_python)
+    try:
+        _, final, wall_s = call_ollama(selected_model, prompt, ctx, raw, keep_alive)
+        if stats:
+            print_stats(selected_model, final, wall_s, ctx)
+    except Exception as e:
+        console.print(f"[red]ERROR:[/red] {e}")
+        raise typer.Exit(1)
+
+@app.command()
+def sh(task: str, model: Optional[str] = None, ctx: int = DEFAULT_CTX, stats: bool = True, raw: bool = False, keep_alive: Optional[str] = None):
+    ask("sh", task, model, ctx, False, stats, raw, keep_alive)
+
+@app.command()
+def py(task: str, model: Optional[str] = None, ctx: int = DEFAULT_CTX, system_python: bool = False, stats: bool = True, raw: bool = False, keep_alive: Optional[str] = None):
+    ask("py", task, model, ctx, system_python, stats, raw, keep_alive)
+
+@app.command()
+def js(task: str, model: Optional[str] = None, ctx: int = DEFAULT_CTX, stats: bool = True, raw: bool = False, keep_alive: Optional[str] = None):
+    ask("js", task, model, ctx, False, stats, raw, keep_alive)
+
+@app.command()
+def reason(task: str, model: Optional[str] = None, ctx: int = DEFAULT_CTX, stats: bool = True, raw: bool = False, keep_alive: Optional[str] = None):
+    ask("reason", task, model, ctx, False, stats, raw, keep_alive)
+
+@app.command()
+def chat(model: str = "mac-small", ctx: int = DEFAULT_CTX):
+    console.print(f"[bold]macai chat[/bold] model={model}. Type :q to quit.")
+    while True:
+        try:
+            task = input("\nmacai> ").strip()
+        except EOFError:
+            break
+        if task in {":q", "quit", "exit"}:
+            break
+        if not task:
+            continue
+        ask("sh", task, model, ctx, False, True, False, None)
+
+@app.command()
+def stats(n: int = 10):
+    path = CACHE / "macai_runs.jsonl"
+    if not path.exists():
+        console.print("No stats yet.")
+        return
+    lines = path.read_text().splitlines()[-n:]
+    table = Table(title=f"Last {len(lines)} macai runs")
+    for col in ["ts", "model", "total_s", "load_s", "prompt_tokens", "output_tokens", "tok_s", "ctx_left_approx"]:
+        table.add_column(col)
+    for line in lines:
+        try:
+            row = json.loads(line)
+            table.add_row(*(str(row.get(c, "")) for c in ["ts", "model", "total_s", "load_s", "prompt_tokens", "output_tokens", "tok_s", "ctx_left_approx"]))
+        except Exception:
+            pass
+    console.print(table)
+
+@app.command()
+def unload(model: str = "all"):
+    models = ["mac-tiny", "mac-small", "mac-medium", "qwen3:4b-thinking"] if model == "all" else [model]
+    for m in models:
+        payload = {"model": m, "prompt": "", "keep_alive": 0, "stream": False}
+        try:
+            req = urllib.request.Request(
+                OLLAMA_URL,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req).read()
+            console.print(f"unloaded {m}")
+        except Exception as e:
+            console.print(f"[red]failed {m}: {e}[/red]")
+
+if __name__ == "__main__":
+    app()
