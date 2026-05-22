@@ -21,13 +21,14 @@ OLLAMA_URL = "http://localhost:11434/api/generate"
 BASE = Path.home() / ".local-ai"
 CACHE = BASE / "cache"
 MEMORY = BASE / "memory"
+SESSION_FILE = BASE / "sessions" / "current.md"
 DEFAULT_CTX = 4096
 
 MODEL_MAP = {
     "tiny": "mac-tiny",
     "small": "mac-small",
     "medium": "mac-medium",
-    "reason": "qwen3:4b-thinking",
+    "reason": "mac-medium",
     "sh": "mac-small",
     "py": "mac-small",
     "js": "mac-small",
@@ -58,7 +59,7 @@ def choose_model(mode: str, task: str) -> str:
     ])
 
     if mode == "reason":
-        return "qwen3:4b-thinking"
+        return "mac-medium"
     if hard:
         return "mac-medium"
     if trivial and mode == "sh":
@@ -140,6 +141,9 @@ npm_version: {run("npm --version")}
 
 LONG_TERM_MEMORY:
 {"".join(mem_chunks)}
+
+SESSION_MEMORY:
+{SESSION_FILE.read_text()[-4000:] if SESSION_FILE.exists() else ""}
 """
 
 def build_prompt(mode: str, task: str, system_python: bool) -> str:
@@ -209,7 +213,7 @@ def call_ollama(model: str, prompt: str, ctx: int, raw: bool, keep_alive: Option
         "prompt": prompt,
         "stream": True,
         "keep_alive": keep_alive if keep_alive is not None else KEEP_POLICY.get(model, "5m"),
-        "options": {"num_ctx": ctx},
+        "options": {"num_ctx": ctx, "num_predict": 256},
     }
 
     req = urllib.request.Request(
@@ -242,6 +246,13 @@ def call_ollama(model: str, prompt: str, ctx: int, raw: bool, keep_alive: Option
     if warn:
         console.print(f"[red]{warn}[/red]")
     print(rendered)
+    try:
+        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with SESSION_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} | {model}\n")
+            f.write(rendered[:1200] + "\n")
+    except Exception:
+        pass
     return rendered, final, time.time() - start
 
 def ns_to_s(ns):

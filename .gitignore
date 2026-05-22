@@ -4,3 +4,10 @@ profile/
 __pycache__/
 *.pyc
 .DS_Store
+
+# local volatile state
+sessions/current.md
+cache/
+profile/
+venv/
+.DS_Store
