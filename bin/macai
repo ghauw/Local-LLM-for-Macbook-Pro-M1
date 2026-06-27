@@ -374,5 +374,12 @@ def unload(model: str = "all"):
         except Exception as e:
             console.print(f"[red]failed {m}: {e}[/red]")
 
+@app.command()
+def kc():
+    console.print("[bold]Knowledge Compiler v0[/bold]")
+    for phase in ("Collecting...", "Reducing...", "Emitting..."):
+        console.print(phase)
+    console.print("Not implemented yet.")
+
 if __name__ == "__main__":
     app()
