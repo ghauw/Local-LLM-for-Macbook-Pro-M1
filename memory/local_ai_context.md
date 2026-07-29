@@ -45,3 +45,10 @@ Current known issue pattern:
 - Port 4002 local Phoenix app.
 - macOS quarantine/provenance may block binaries after tar extraction.
 - Some copied app paths reference /Users/kirandev and need /Users/sayan replacement.
+
+Session memory rules:
+- Use ~/.local-ai/sessions/current.md as short-term task memory.
+- Keep only compact summaries, command outputs, decisions, corrections.
+- Do not inject raw huge logs unless user asks.
+- For long tasks: reason -> command -> observe -> summarize -> next step.
+- Storage-backed memory must be explicitly read/injected by macai.

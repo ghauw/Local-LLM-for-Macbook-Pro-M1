@@ -1,0 +1,24 @@
+default:
+  shell: mac-tiny
+  python: mac-small
+  javascript: mac-small
+  git: mac-small
+  research: mac-medium
+  doctor: mac-medium
+
+reasoning:
+  short: mac-medium
+  long: qwen3:4b-thinking
+
+limits:
+  shell_tokens: 128
+  python_tokens: 256
+  javascript_tokens: 256
+  research_tokens: 512
+  doctor_tokens: 512
+
+keep_alive:
+  mac-tiny: 30m
+  mac-small: 30m
+  mac-medium: 5m
+  qwen3:4b-thinking: 2m
